@@ -32,6 +32,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useScoredInduction } from "@/hooks/useScoredInduction";
 import { useScoringConfig } from "@/hooks/useScoringConfig";
 import { useTrainsets } from "@/hooks/useTrainsets";
+import { useWebSocket } from "@/services/websocketService";
 import { toast } from "sonner";
 import type { ScoredTrainset, ScoringConfigResponse, ScoringWeights } from "@/types";
 
@@ -57,6 +58,7 @@ export default function ScoredInductionPage() {
 
   const scoringConfig = useScoringConfig();
   const { data: allTrainsets } = useTrainsets(); // Fetch ALL trainsets for ML suggestions
+  const { isConnected, subscribe } = useWebSocket();
 
   const params = useMemo(() => {
     const parsedMinScore = minScore.trim() ? Number(minScore) : undefined;
@@ -296,6 +298,34 @@ export default function ScoredInductionPage() {
       generateMLSuggestions(false); // Don't show toast on auto-generation
     }
   }, [data]);
+
+  // WebSocket subscription for real-time updates
+  useEffect(() => {
+    if (isConnected) {
+      const unsubscribeTrainsetUpdate = subscribe('TRAINSET_DECISION_UPDATE', (updateData) => {
+        console.log('Real-time trainset update received in ScoredInductionPage:', updateData);
+        
+        // Show toast notification
+        toast.success(`Trainset ${updateData.trainsetId} updated to ${updateData.newDecision}`);
+        
+        // Invalidate current data to refresh the table
+        invalidate();
+      });
+
+      const unsubscribeInductionRun = subscribe('INDUCTION_RUN_COMPLETED', (runData) => {
+        console.log('Real-time induction run completed:', runData);
+        toast.info(`New induction plan available: ${runData.runId}`);
+        
+        // Refresh the scored induction data to reflect the new plan
+        invalidate();
+      });
+
+      return () => {
+        unsubscribeTrainsetUpdate();
+        unsubscribeInductionRun();
+      };
+    }
+  }, [isConnected, subscribe, invalidate]);
 
   if (isLoading) return <div className="p-6">Loading...</div>;
   if (error) return <div className="p-6 text-red-600">Error: {error.message}</div>;

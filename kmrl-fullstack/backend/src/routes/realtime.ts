@@ -108,6 +108,15 @@ function handleWebSocketMessage(ws: ExtendedWebSocket, data: any) {
       // Send real-time updates for subscribed trainset
       sendRealTimeUpdates(ws, data.trainsetId);
       break;
+    case 'TRAINSET_DECISION_UPDATE':
+      // Handle trainset decision changes from clients
+      console.log('Received trainset decision update:', data.data);
+      // Broadcast to all other clients
+      broadcast({
+        type: 'TRAINSET_DECISION_UPDATE',
+        data: data.data
+      });
+      break;
     default:
       console.log('Unknown WebSocket message type:', data.type);
   }
@@ -231,6 +240,51 @@ router.post('/whatsapp/send', async (req, res) => {
     res.json({ success: true, result });
   } catch (error) {
     res.status(500).json({ error: 'Failed to send WhatsApp message' });
+  }
+});
+
+// Manual Trainset Decision Update Route
+router.post('/trainset/decision', async (req, res) => {
+  try {
+    const { trainsetId, newDecision, reason, score } = req.body;
+    
+    // Update trainset decision in the database
+    const updatedTrainset = await Trainset.findOneAndUpdate(
+      { id: trainsetId },
+      { 
+        recommendation: newDecision,
+        lastUpdated: new Date(),
+        manualOverride: true,
+        overrideReason: reason
+      },
+      { new: true }
+    );
+    
+    if (!updatedTrainset) {
+      return res.status(404).json({ error: 'Trainset not found' });
+    }
+    
+    // Broadcast real-time update to all connected clients
+    broadcast({
+      type: 'TRAINSET_DECISION_UPDATE',
+      data: {
+        trainsetId,
+        newDecision,
+        oldDecision: updatedTrainset.recommendation,
+        reason,
+        score: score || 0,
+        timestamp: new Date()
+      }
+    });
+    
+    res.json({ 
+      success: true, 
+      trainset: updatedTrainset,
+      message: `Updated ${trainsetId} to ${newDecision}`
+    });
+  } catch (error) {
+    console.error('Failed to update trainset decision:', error);
+    res.status(500).json({ error: 'Failed to update trainset decision' });
   }
 });
 

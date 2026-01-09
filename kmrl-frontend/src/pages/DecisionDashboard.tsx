@@ -27,7 +27,9 @@ import {
   MessageSquare,
   Database,
   Wifi,
-  Activity
+  Activity,
+  Lightbulb,
+  Sparkles
 } from "lucide-react";
 import {
   useKPIDashboard,
@@ -38,6 +40,7 @@ import {
   useResolveConflict
 } from "@/hooks/useDecision";
 import { useWebSocket } from "@/services/websocketService";
+import { getGlobalWebSocketService } from "@/services/websocketService";
 import { showToast } from "@/lib/toast";
 import type { ConflictAlert, Decision } from "@/types";
 import { useServices } from "@/context/ServicesProvider";
@@ -149,14 +152,76 @@ const DecisionDashboard = () => {
         showToast('WhatsApp message processed!', 'success');
       });
 
+      const unsubscribeInductionRun = subscribe('INDUCTION_RUN_COMPLETED', (data) => {
+        console.log('Induction run completed:', data);
+        // Update the induction run state if this is a new run from another client
+        if (!inductionRun || inductionRun.runId !== data.runId) {
+          setInductionRun(data);
+          showToast(`New induction plan available: ${data.runId}`, 'info');
+        }
+      });
+
+      const unsubscribeTrainsetUpdate = subscribe('TRAINSET_DECISION_UPDATE', (data) => {
+        console.log('Trainset decision update received:', data);
+        // Refresh induction run if it exists to show real-time changes
+        if (inductionRun) {
+          // Update the specific trainset in the current induction run
+          const updateTrainsetInRun = (category: 'revenue' | 'standby' | 'ibl') => {
+            const updatedCategory = inductionRun[category].map(item => 
+              item.trainsetId === data.trainsetId 
+                ? { ...item, decision: data.newDecision, reasons: [...item.reasons, `Real-time update: ${data.reason}`] }
+                : item
+            );
+            return updatedCategory;
+          };
+
+          setInductionRun(prev => {
+            if (!prev) return prev;
+            
+            // Find which category the trainset is currently in
+            let currentCategory: 'revenue' | 'standby' | 'ibl' | null = null;
+            if (prev.revenue.some(item => item.trainsetId === data.trainsetId)) currentCategory = 'revenue';
+            else if (prev.standby.some(item => item.trainsetId === data.trainsetId)) currentCategory = 'standby';
+            else if (prev.ibl.some(item => item.trainsetId === data.trainsetId)) currentCategory = 'ibl';
+
+            if (!currentCategory) return prev;
+
+            // Remove from current category
+            const updatedCurrent = prev[currentCategory].filter(item => item.trainsetId !== data.trainsetId);
+            
+            // Add to new category
+            const updatedNew = [...prev[data.newDecision.toLowerCase() as 'revenue' | 'standby' | 'ibl'], {
+              trainsetId: data.trainsetId,
+              decision: data.newDecision,
+              score: data.score || 0,
+              reasons: data.reasons || [`Real-time update: ${data.reason}`],
+              blockers: data.blockers || []
+            }];
+
+            return {
+              ...prev,
+              [currentCategory]: updatedCurrent,
+              [data.newDecision.toLowerCase()]: updatedNew,
+              counts: {
+                ...prev.counts,
+                [currentCategory]: prev.counts[currentCategory] - 1,
+                [data.newDecision.toLowerCase()]: prev.counts[data.newDecision.toLowerCase() as 'revenue' | 'standby' | 'ibl'] + 1
+              }
+            };
+          });
+        }
+      });
+
       return () => {
         unsubscribeFitness();
         unsubscribeMileage();
         unsubscribeMaximo();
         unsubscribeWhatsApp();
+        unsubscribeInductionRun();
+        unsubscribeTrainsetUpdate();
       };
     }
-  }, [isConnected, subscribe]);
+  }, [isConnected, subscribe, inductionRun]);
 
   useEffect(() => {
     if (activeTab !== "optimization") return;
@@ -194,6 +259,49 @@ const DecisionDashboard = () => {
     }
   };
 
+  const handleTrainsetDecisionChange = async (trainsetId: string, currentDecision: string, score: number, reasons: string[]) => {
+    // Create a simple dialog for decision change
+    const newDecision = prompt(
+      `Change decision for ${trainsetId}?\nCurrent: ${currentDecision}\n\nEnter new decision (REVENUE/STANDBY/IBL):`,
+      currentDecision
+    );
+    
+    if (!newDecision || !['REVENUE', 'STANDBY', 'IBL'].includes(newDecision.toUpperCase())) {
+      return;
+    }
+
+    try {
+      // Update the trainset decision via API
+      await httpClient.post('/realtime/trainset/decision', {
+        trainsetId,
+        newDecision: newDecision.toUpperCase(),
+        reason: `Manual change from ${currentDecision} to ${newDecision.toUpperCase()}`,
+        score
+      });
+
+      // Broadcast the change via WebSocket
+      if (isConnected) {
+        const ws = getGlobalWebSocketService();
+        ws.send({
+          type: 'TRAINSET_DECISION_UPDATE',
+          data: {
+            trainsetId,
+            newDecision: newDecision.toUpperCase(),
+            oldDecision: currentDecision,
+            reason: `Manual change from ${currentDecision} to ${newDecision.toUpperCase()}`,
+            score,
+            reasons: [...reasons, `Manual change: ${currentDecision} → ${newDecision.toUpperCase()}`]
+          }
+        });
+      }
+
+      showToast(`Changed ${trainsetId} from ${currentDecision} to ${newDecision.toUpperCase()}`, 'success');
+    } catch (error: any) {
+      console.error('Failed to change trainset decision:', error);
+      showToast(error?.message || 'Failed to change trainset decision', 'error');
+    }
+  };
+
   const runTonightPlan = async () => {
     try {
       setIsRunningInduction(true);
@@ -201,6 +309,23 @@ const DecisionDashboard = () => {
       const data = await httpClient.post<InductionRunResponse>(path, {});
 
       setInductionRun(data);
+      
+      // Broadcast the induction run results to all WebSocket clients
+      if (isConnected) {
+        const ws = getGlobalWebSocketService();
+        ws.send({
+          type: 'INDUCTION_RUN_COMPLETED',
+          data: {
+            runId: data.runId,
+            createdAt: data.createdAt,
+            counts: data.counts,
+            revenue: data.revenue,
+            standby: data.standby,
+            ibl: data.ibl
+          }
+        });
+      }
+      
       showToast(`Induction run created: ${data.runId}`, "success");
     } catch (error: any) {
       console.error("Failed to run induction:", error);
@@ -1077,8 +1202,89 @@ const DecisionDashboard = () => {
                   </div>
 
                   {inductionRun && (
-                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-                      <Card>
+                    <>
+                      {/* Plan Summary and Analysis */}
+                      <Card className="border-l-4 border-l-blue-500">
+                        <CardHeader>
+                          <CardTitle className="flex items-center gap-2">
+                            <Lightbulb className="w-5 h-5 text-blue-500" />
+                            Night Plan Analysis & Recommendations
+                          </CardTitle>
+                          <CardDescription>
+                            Detailed breakdown of tonight's induction plan with AI-powered insights
+                          </CardDescription>
+                        </CardHeader>
+                        <CardContent className="space-y-4">
+                          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                            <div className="text-center p-4 bg-green-50 dark:bg-green-950 rounded-lg">
+                              <div className="text-2xl font-bold text-green-600">{inductionRun.counts.revenue}</div>
+                              <div className="text-sm text-green-700 dark:text-green-300">Revenue Service</div>
+                              <div className="text-xs text-muted-foreground mt-1">Available for service</div>
+                            </div>
+                            <div className="text-center p-4 bg-yellow-50 dark:bg-yellow-950 rounded-lg">
+                              <div className="text-2xl font-bold text-yellow-600">{inductionRun.counts.standby}</div>
+                              <div className="text-sm text-yellow-700 dark:text-yellow-300">Standby</div>
+                              <div className="text-xs text-muted-foreground mt-1">Ready for deployment</div>
+                            </div>
+                            <div className="text-center p-4 bg-red-50 dark:bg-red-950 rounded-lg">
+                              <div className="text-2xl font-bold text-red-600">{inductionRun.counts.ibl}</div>
+                              <div className="text-sm text-red-700 dark:text-red-300">IBL (Blocked)</div>
+                              <div className="text-xs text-muted-foreground mt-1">Maintenance required</div>
+                            </div>
+                          </div>
+
+                          {/* AI Suggestions */}
+                          <Alert className="border-blue-200 bg-blue-50 dark:bg-blue-950 dark:border-blue-800">
+                            <Sparkles className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                            <AlertDescription className="text-sm">
+                              <div className="font-semibold text-blue-900 dark:text-blue-100 mb-2">AI Analysis & Actionable Recommendations:</div>
+                              <ul className="space-y-2 text-blue-800 dark:text-blue-300">
+                                {inductionRun.counts.revenue >= 8 && (
+                                  <li className="flex items-start gap-2">
+                                    <span className="text-green-600 mt-0.5">✅</span>
+                                    <div>
+                                      <strong>Strong Fleet Availability:</strong> {inductionRun.counts.revenue} trainsets ready for revenue service ensures optimal punctuality and capacity for peak hours.
+                                      <div className="text-xs mt-1">Consider maintaining current fitness and cleaning schedules to sustain this performance level.</div>
+                                    </div>
+                                  </li>
+                                )}
+                                {inductionRun.counts.standby > 0 && (
+                                  <li className="flex items-start gap-2">
+                                    <span className="text-blue-500 mt-0.5">⚡</span>
+                                    <div>
+                                      <strong>Strategic Reserve:</strong> {inductionRun.counts.standby} trainsets on standby provide flexibility for unexpected demand or equipment failures.
+                                      <div className="text-xs mt-1">These can be quickly deployed to cover service gaps without disrupting regular operations.</div>
+                                    </div>
+                                  </li>
+                                )}
+                                {inductionRun.counts.ibl > 0 && (
+                                  <li className="flex items-start gap-2">
+                                    <span className="text-orange-500 mt-0.5">🔧</span>
+                                    <div>
+                                      <strong>Maintenance Priority:</strong> {inductionRun.counts.ibl} trainsets require attention - focus on resolving blockers to improve availability.
+                                      <div className="text-xs mt-1">Address fitness certificates, job cards, and cleaning issues first to maximize operational fleet.</div>
+                                    </div>
+                                  </li>
+                                )}
+                                <li className="flex items-start gap-2">
+                                  <span className="text-blue-500 mt-0.5">💡</span>
+                                  <div>
+                                    <strong>Real-Time Monitoring:</strong> All changes are tracked live - any updates to fitness, mileage, or job cards will automatically update this plan.
+                                    <div className="text-xs mt-1">Use the interactive controls to make immediate adjustments as conditions change throughout the night.</div>
+                                  </div>
+                                </li>
+                                <li className="flex items-start gap-2">
+                                  <span className="text-purple-500 mt-0.5">📊</span>
+                                  <div>
+                                    <strong>Optimization Opportunity:</strong> Current plan shows {((inductionRun.counts.revenue / 40) * 100).toFixed(1)}% revenue utilization.
+                                      <div className="text-xs mt-1">Consider adjusting cleaning schedules or fitness maintenance to increase available trainsets if service demand grows.</div>
+                                    </div>
+                                  </li>
+                                )}
+
+                      {/* Detailed Trainset Breakdown */}
+                      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                        <Card>
                         <CardHeader>
                           <CardTitle className="text-base">REVENUE</CardTitle>
                           <CardDescription>Eligible (ranked by score)</CardDescription>
@@ -1088,13 +1294,30 @@ const DecisionDashboard = () => {
                             <div className="text-sm text-muted-foreground">No eligible trainsets</div>
                           ) : (
                             inductionRun.revenue.map((r) => (
-                              <div key={r.trainsetId} className="border rounded-md p-3">
+                              <div key={r.trainsetId} className="border rounded-md p-3 hover:bg-muted/50 transition-colors">
                                 <div className="flex items-center justify-between">
                                   <div className="font-medium">{r.trainsetId}</div>
-                                  <Badge variant="secondary">Score {r.score}</Badge>
+                                  <div className="flex items-center gap-2">
+                                    <Badge variant="secondary">Score {r.score}</Badge>
+                                    <Button 
+                                      size="sm" 
+                                      variant="outline" 
+                                      onClick={() => handleTrainsetDecisionChange(r.trainsetId, 'REVENUE', r.score, r.reasons)}
+                                      className="h-6 px-2 text-xs"
+                                    >
+                                      Change
+                                    </Button>
+                                  </div>
                                 </div>
                                 <div className="text-xs text-muted-foreground mt-2">
-                                  {r.reasons?.length ? r.reasons.join(" | ") : "Eligible"}
+                                  {r.reasons?.length ? r.reasons.slice(0, 3).join(" | ") : "Eligible"}
+                                </div>
+                                <div className="mt-2 flex flex-wrap gap-1">
+                                  {r.reasons?.slice(0, 2).map((reason, idx) => (
+                                    <span key={idx} className="inline-block bg-muted text-muted-foreground px-2 py-1 rounded text-xs">
+                                      {reason.length > 20 ? reason.substring(0, 20) + "..." : reason}
+                                    </span>
+                                  ))}
                                 </div>
                               </div>
                             ))
@@ -1112,13 +1335,30 @@ const DecisionDashboard = () => {
                             <div className="text-sm text-muted-foreground">None</div>
                           ) : (
                             inductionRun.standby.map((r) => (
-                              <div key={r.trainsetId} className="border rounded-md p-3">
+                              <div key={r.trainsetId} className="border rounded-md p-3 hover:bg-muted/50 transition-colors">
                                 <div className="flex items-center justify-between">
                                   <div className="font-medium">{r.trainsetId}</div>
-                                  <Badge variant="secondary">Score {r.score}</Badge>
+                                  <div className="flex items-center gap-2">
+                                    <Badge variant="secondary">Score {r.score}</Badge>
+                                    <Button 
+                                      size="sm" 
+                                      variant="outline" 
+                                      onClick={() => handleTrainsetDecisionChange(r.trainsetId, 'STANDBY', r.score, r.reasons)}
+                                      className="h-6 px-2 text-xs"
+                                    >
+                                      Change
+                                    </Button>
+                                  </div>
                                 </div>
                                 <div className="text-xs text-muted-foreground mt-2">
-                                  {r.reasons?.length ? r.reasons.join(" | ") : "Standby"}
+                                  {r.reasons?.length ? r.reasons.slice(0, 3).join(" | ") : "Standby"}
+                                </div>
+                                <div className="mt-2 flex flex-wrap gap-1">
+                                  {r.reasons?.slice(0, 2).map((reason, idx) => (
+                                    <span key={idx} className="inline-block bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200 px-2 py-1 rounded text-xs">
+                                      {reason.length > 20 ? reason.substring(0, 20) + "..." : reason}
+                                    </span>
+                                  ))}
                                 </div>
                               </div>
                             ))
@@ -1136,20 +1376,38 @@ const DecisionDashboard = () => {
                             <div className="text-sm text-muted-foreground">None blocked</div>
                           ) : (
                             inductionRun.ibl.map((r) => (
-                              <div key={r.trainsetId} className="border rounded-md p-3">
+                              <div key={r.trainsetId} className="border rounded-md p-3 hover:bg-red-50 dark:hover:bg-red-950 transition-colors border-red-200">
                                 <div className="flex items-center justify-between">
                                   <div className="font-medium">{r.trainsetId}</div>
-                                  <Badge variant="destructive">Blocked</Badge>
+                                  <div className="flex items-center gap-2">
+                                    <Badge variant="destructive">Blocked</Badge>
+                                    <Button 
+                                      size="sm" 
+                                      variant="outline" 
+                                      onClick={() => handleTrainsetDecisionChange(r.trainsetId, 'IBL', r.score, r.blockers || r.reasons)}
+                                      className="h-6 px-2 text-xs"
+                                    >
+                                      Change
+                                    </Button>
+                                  </div>
                                 </div>
                                 <div className="text-xs text-muted-foreground mt-2">
-                                  {(r.blockers?.length ? r.blockers : r.reasons)?.join(" | ")}
+                                  {(r.blockers?.length ? r.blockers : r.reasons)?.slice(0, 3).join(" | ") || "Blocked"}
+                                </div>
+                                <div className="mt-2 flex flex-wrap gap-1">
+                                  {(r.blockers || r.reasons)?.slice(0, 2).map((reason: string, idx: number) => (
+                                    <span key={idx} className="inline-block bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200 px-2 py-1 rounded text-xs">
+                                      {reason.length > 20 ? reason.substring(0, 20) + "..." : reason}
+                                    </span>
+                                  ))}
                                 </div>
                               </div>
                             ))
                           )}
                         </CardContent>
                       </Card>
-                    </div>
+                      </div>
+                    </>
                   )}
                 </CardContent>
               </Card>
